@@ -223,7 +223,7 @@ export default function SettingsPage() {
               <Input
                 value={settings.flutter_sdk_path}
                 onChange={(e) => update("flutter_sdk_path", e.target.value)}
-                placeholder="C:\flutter\bin\flutter"
+                placeholder="/Users/you/flutter/bin/flutter"
                 className="h-9 font-mono text-sm"
               />
               <Button
@@ -249,7 +249,7 @@ export default function SettingsPage() {
               <Input
                 value={settings.android_sdk_path}
                 onChange={(e) => update("android_sdk_path", e.target.value)}
-                placeholder="C:\Android\sdk"
+                placeholder="~/Library/Android/sdk"
                 className="h-9 font-mono text-sm"
               />
               <Button

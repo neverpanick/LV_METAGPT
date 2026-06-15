@@ -205,8 +205,20 @@ class FlutterBuilder:
         self.results = {"output_path": str(self.output_path), "builds": {}}
 
         if not FLUTTER_PATH:
-            msg = "Flutter SDK was not found on this machine. Install Flutter and set FLUTTER_PATH."
+            msg = ("Flutter SDK was not found on this machine, so the APK/AAB could not be "
+                   "built locally. The generated Flutter source and a GitHub Actions workflow "
+                   "(.github/workflows/build-android.yml) have been written to the project — "
+                   "download the source and push to GitHub to build the APK/AAB in CI.")
             await self._log(msg, "error")
+            # Still emit the source + CI workflow so there is a path to an APK/AAB
+            # even without a local Flutter/Android toolchain (Android is buildable
+            # on any CI runner; Flutter just isn't installed here).
+            try:
+                await self._materialise(files)
+                wf = self._write_android_workflow()
+                await self._log(f"Added Android CI workflow: {wf.relative_to(self.output_path)}")
+            except Exception:
+                logger.exception("Failed to write Android source / CI workflow")
             for bt in build_types:
                 self.results["builds"][bt] = {"status": "failed", "error": msg, "build_type": bt}
             return self.results
@@ -215,9 +227,12 @@ class FlutterBuilder:
 
         try:
             await self._materialise(files)
+            self._sanitize_pubspec()        # valid YAML before `flutter create` parses it
             await self._scaffold()
             await self._apply_source(files)
+            self._sanitize_pubspec()        # ...and again after the source overlay re-writes it
             await self._patch_android()
+            self._write_android_workflow()  # ship the CI workflow inside the project
         except Exception as exc:  # noqa: BLE001
             logger.exception("Flutter project preparation failed")
             await self._log(f"Project preparation failed: {exc}", "error")
@@ -225,10 +240,35 @@ class FlutterBuilder:
                 self.results["builds"][bt] = {"status": "failed", "error": str(exc), "build_type": bt}
             return self.results
 
-        # Dependencies + static analysis (with auto-fix)
-        dep_ok = await self.get_dependencies()
-        if dep_ok:
-            await self.analyze(files)
+        # Dependencies + static analysis. STRICT (fail-fast): an unresolved error
+        # here halts the build — we never compile on top of broken deps/code.
+        if not await self.get_dependencies():
+            msg = "flutter pub get failed — dependencies unresolved. Build halted (fail-fast); resolve dependencies and rebuild."
+            await self._log(msg, "error")
+            for bt in build_types:
+                self.results["builds"][bt] = {"status": "failed", "error": msg, "build_type": bt}
+            return self.results
+
+        if not await self.analyze(files):
+            msg = "flutter analyze found errors that auto-fix could not resolve. Build halted (fail-fast); fix the code errors and rebuild."
+            await self._log(msg, "error")
+            for bt in build_types:
+                self.results["builds"][bt] = {"status": "failed", "error": msg, "build_type": bt}
+            return self.results
+
+        # STRICT signing: a release APK / AAB must be release-signed. If signing is
+        # unavailable, FAIL those targets instead of silently debug-signing them.
+        if not getattr(self, "_signing_available", False):
+            sign_msg = ("Release signing is unavailable (keystore/keytool failed). A release "
+                        "artifact must not be debug-signed — fix signing, then rebuild.")
+            blocked = [bt for bt in build_types if bt in ("release_apk", "aab")]
+            for bt in blocked:
+                self.results["builds"][bt] = {"status": "failed", "error": sign_msg, "build_type": bt}
+            if blocked:
+                await self._log(f"Blocking {', '.join(blocked)} — {sign_msg}", "error")
+            build_types = [bt for bt in build_types if bt not in blocked]
+            if not build_types:
+                return self.results
 
         # flutter clean prevents stale artifacts between build types
         await self._log("Cleaning previous build artifacts (flutter clean)…")
@@ -258,11 +298,29 @@ class FlutterBuilder:
         self.output_path.mkdir(parents=True, exist_ok=True)
         self._write_files(files)
 
+    # Native Android/Gradle config the agent must NOT own — `flutter create` (and
+    # _patch_android for app/build.gradle.kts) generate version-correct files for the
+    # installed toolchain. Agent-emitted gradle is usually stale (e.g. references an
+    # undefined `kotlin_version`, or a Groovy build.gradle that collides with the
+    # scaffold's build.gradle.kts) and breaks the build.
+    def _is_scaffold_owned(self, rel: str) -> bool:
+        scaffold = {
+            "android/build.gradle", "android/build.gradle.kts",
+            "android/settings.gradle", "android/settings.gradle.kts",
+            "android/app/build.gradle",            # Groovy — collides with the .kts scaffold
+            "android/gradle.properties", "android/local.properties",
+            "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+        }
+        return rel in scaffold or rel.startswith(("android/gradle/", "android/gradlew"))
+
     def _write_files(self, files: List[dict]) -> None:
         for f in files:
             rel = (f.get("path") or "").lstrip("/\\").replace("\\", "/")
             # Only Flutter app source belongs in the flutter project root.
             if not rel or rel.startswith(("backend_generated/", "qa/", "frontend/", "docs/")):
+                continue
+            # Let the scaffold own native Android/Gradle config (avoids build-breaking collisions).
+            if self._is_scaffold_owned(rel):
                 continue
             target = self.output_path / rel
             try:
@@ -270,6 +328,78 @@ class FlutterBuilder:
                 target.write_text(f.get("content") or "", encoding="utf-8")
             except Exception:
                 logger.debug("could not write %s", rel, exc_info=True)
+
+    def _write_android_workflow(self) -> Path:
+        """Write a GitHub Actions workflow that builds a release APK + AAB on a CI
+        runner. Lets users produce Android artifacts without a local Flutter/Android
+        toolchain — they push the source to GitHub and download the artifacts."""
+        app_id = self.app_meta.get("app_id") or ""
+        app_name = self.app_meta.get("app_name") or self.app_meta.get("project_name") or "App"
+        org, name = _flutter_org_and_name(app_id, self.app_meta.get("project_name", "app"))
+        workflow = f"""# GitHub Actions — build Android APK + AAB for "{app_name}"
+# Auto-generated by AgentForge. Flutter/Android are NOT needed locally; this
+# builds on a CI runner. Push to GitHub (or run it from the Actions tab), then
+# download the .apk / .aab from the run's Artifacts section.
+#
+# NOTE: release artifacts are signed with Flutter's debug key — fine for testing
+# and sideloading. For Play Store upload, add your upload keystore as repo
+# secrets and wire up android/app signingConfigs.
+name: Build Android APK & AAB
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Restore Android platform shell (idempotent)
+        run: flutter create --org {org} --project-name {name} .
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Build release AAB
+        run: flutter build appbundle --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: {name}-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+
+      - name: Upload AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: {name}-release-aab
+          path: build/app/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+"""
+        wf_dir = self.output_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        path = wf_dir / "build-android.yml"
+        path.write_text(workflow, encoding="utf-8")
+        return path
 
     async def _scaffold(self) -> None:
         """Generate a real android/web shell with `flutter create`, then we overlay source."""
@@ -293,6 +423,61 @@ class FlutterBuilder:
         # The scaffold's default test references the scaffold package name; our
         # generated test (if any) already overwrote it. Nothing else to do.
         await self._log("Overlaid generated Dart source onto the scaffold ✓")
+
+    def _sanitize_pubspec(self) -> None:
+        """Make the generated pubspec.yaml valid YAML. The LLM sometimes copies a
+        messy project title verbatim into `name:`/`description:`, leaving unquoted
+        colons or newlines that break the YAML parser — which makes `flutter create`
+        and `flutter pub get` fail. We quote the description, force `name` to a valid
+        Dart package id, and if the file still won't parse, regenerate a clean one."""
+        path = self.output_path / "pubspec.yaml"
+        if not path.exists():
+            return
+        try:
+            text = path.read_text(encoding="utf-8")
+        except Exception:
+            return
+
+        def _fix_desc(m: "re.Match") -> str:
+            raw = re.sub(r"\s+", " ", m.group(1).strip().strip("'\"")).replace('"', "'")
+            return f'description: "{(raw or "A Flutter application.")[:140]}"'
+
+        pkg_default = getattr(self, "_pkg_name", None) or "app"
+
+        def _fix_name(m: "re.Match") -> str:
+            raw = m.group(1).strip().strip("'\"")
+            safe = re.sub(r"[^a-z0-9_]", "_", raw.lower()).strip("_") or pkg_default
+            if not safe[0].isalpha():
+                safe = "app_" + safe
+            return f"name: {safe[:40]}"
+
+        new = re.sub(r"(?m)^description:[ \t]*(.*)$", _fix_desc, text, count=1)
+        new = re.sub(r"(?m)^name:[ \t]*(.*)$", _fix_name, new, count=1)
+
+        # Validate; if still broken, fall back to a known-good pubspec.
+        try:
+            import yaml
+            yaml.safe_load(new)
+        except Exception:
+            pkg = pkg_default
+            new = (
+                f"name: {pkg}\n"
+                'description: "A Flutter application generated by AgentForge."\n'
+                "publish_to: 'none'\n"
+                "version: 1.0.0+1\n\n"
+                "environment:\n  sdk: '>=3.0.0 <4.0.0'\n\n"
+                "dependencies:\n  flutter:\n    sdk: flutter\n"
+                "  http: ^1.1.0\n  provider: ^6.1.1\n  shared_preferences: ^2.2.2\n"
+                "  go_router: ^12.1.1\n  intl: ^0.18.1\n\n"
+                "dev_dependencies:\n  flutter_test:\n    sdk: flutter\n  flutter_lints: ^3.0.0\n\n"
+                "flutter:\n  uses-material-design: true\n"
+            )
+
+        if new != text:
+            try:
+                path.write_text(new, encoding="utf-8")
+            except Exception:
+                logger.exception("could not sanitize pubspec.yaml")
 
     async def _patch_android(self) -> None:
         """Patch build.gradle.kts + manifest and write key.properties."""
@@ -338,12 +523,19 @@ class FlutterBuilder:
         self._signing_available = signing_available
 
     def _build_gradle_kts(self, app_id: str, version_name: str, version_code: int) -> str:
+        # Mirrors the template `flutter create` emits for the installed Flutter/AGP
+        # version (AGP 9.x uses the top-level `kotlin { compilerOptions { ... } }`
+        # DSL — the old `android { kotlinOptions { ... } }` block was removed and
+        # causes a script-compilation error). compileSdk/min/target/version are
+        # taken from `flutter.*` so they always match the toolchain; only appId,
+        # version, and keystore signing are injected.
         return f"""import java.util.Properties
 import java.io.FileInputStream
 
 plugins {{
     id("com.android.application")
-    id("kotlin-android")
+    // The Flutter Gradle Plugin must be applied after the Android plugin and
+    // applies the Kotlin plugin itself.
     id("dev.flutter.flutter-gradle-plugin")
 }}
 
@@ -355,22 +547,18 @@ if (keystorePropertiesFile.exists()) {{
 
 android {{
     namespace = "{app_id}"
-    compileSdk = 35
+    compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
     compileOptions {{
-        sourceCompatibility = JavaVersion.VERSION_11
-        targetCompatibility = JavaVersion.VERSION_11
-    }}
-
-    kotlinOptions {{
-        jvmTarget = JavaVersion.VERSION_11.toString()
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }}
 
     defaultConfig {{
         applicationId = "{app_id}"
-        minSdk = 21
-        targetSdk = 35
+        minSdk = flutter.minSdkVersion
+        targetSdk = flutter.targetSdkVersion
         versionCode = {version_code}
         versionName = "{version_name}"
     }}
@@ -399,6 +587,12 @@ android {{
             isMinifyEnabled = false
             isShrinkResources = false
         }}
+    }}
+}}
+
+kotlin {{
+    compilerOptions {{
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }}
 }}
 

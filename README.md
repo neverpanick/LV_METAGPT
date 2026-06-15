@@ -17,7 +17,7 @@ A full-stack AI app builder. Describe your idea, watch a team of AI agents plan 
 ## Prerequisites
 
 - Python 3.11
-- Node.js 18+
+- Node.js 18+ (20 LTS recommended)
 - An Anthropic API key
 
 ## Setup
@@ -25,7 +25,7 @@ A full-stack AI app builder. Describe your idea, watch a team of AI agents plan 
 ### 1. Clone & configure
 
 ```bash
-cd C:\LV_MetaGpt
+cd ~/LV_METAGPT
 cp .env.example backend/.env
 # Edit backend/.env and add your ANTHROPIC_API_KEY
 ```
@@ -34,9 +34,9 @@ cp .env.example backend/.env
 
 ```bash
 cd backend
-python -m venv venv
-venv\Scripts\activate          # Windows
-# source venv/bin/activate     # macOS/Linux
+python3 -m venv venv
+source venv/bin/activate        # macOS/Linux
+# venv\Scripts\activate         # Windows
 pip install -r requirements.txt
 ```
 
@@ -51,21 +51,22 @@ npm install
 
 ## Running
 
-Open two terminals from the `C:\LV_MetaGpt` folder:
+Open two terminals from the `~/LV_METAGPT` folder (or just run `./start_all.sh`):
 
 **Terminal 1 — Backend**
 ```bash
 cd backend
+source venv/bin/activate
 uvicorn main:app --reload --port 8000
 ```
 
 **Terminal 2 — Frontend**
 ```bash
 cd frontend
-npm run dev
+npm run dev -- -p 3001
 ```
 
-Open **http://localhost:3000** in your browser.
+Open **http://localhost:3001** in your browser.
 
 ## How it works
 
@@ -79,7 +80,7 @@ Open **http://localhost:3000** in your browser.
 ## Project structure
 
 ```
-C:\LV_MetaGpt\
+~/LV_METAGPT/
 ├── backend/
 │   ├── main.py              FastAPI entry point
 │   ├── config.py            Environment settings

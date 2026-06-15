@@ -111,6 +111,28 @@ async def _run_build_task(project_id: int, build_types: List[str]) -> None:
             return
         files = code.get("files") or []
 
+        # STRICT (fail-fast): never build incomplete/degraded code. If code-gen was
+        # truncated (missing screens) or fell back to a minimal stub, block the build
+        # and tell the user to regenerate.
+        fe = code.get("frontend") or {}
+        if isinstance(fe, dict) and (fe.get("truncated") or fe.get("used_fallback")):
+            reason = ("code generation was truncated — some screens/files are missing"
+                      if fe.get("truncated")
+                      else "code generation fell back to a minimal stub")
+            block_msg = (f"Build halted (fail-fast): {reason}. Regenerate the app so the code is "
+                         f"complete, then build again.")
+            logger.error("Build blocked for project %s — %s", project_id, block_msg)
+            db.query(BuildArtifact).filter(BuildArtifact.project_id == project_id).delete()
+            for bt in build_types:
+                db.add(BuildArtifact(project_id=project_id, build_type=bt, status="failed",
+                                     error=block_msg, file_path="", file_size="",
+                                     file_size_bytes=0, duration_secs=0))
+            p.build_status = "done"
+            db.commit()
+            await ws_manager.broadcast(project_id, {"type": "build_status", "stage": "error",
+                                                    "message": block_msg})
+            return
+
         app_id = (p.app_id or "").strip() or f"com.agentforge.app{project_id}"
         app_name = p.name or "App"
 

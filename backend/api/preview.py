@@ -216,7 +216,7 @@ def run_locally(project_id: int, db: Session = Depends(get_db)):
     fe_dir = layout["fe_dir"]
     be_dir = layout["be_dir"]
     py_cmd, py_note = _detect_python_command()
-    activate = _detect_venv_activate(be_dir) if be_dir else r"venv\Scripts\activate"
+    activate = _detect_venv_activate(be_dir)
 
     # AgentForge itself runs on 8000 + 3000 — pick non-conflicting ports for
     # the generated app so the user never hits WinError 10013 / EADDRINUSE.

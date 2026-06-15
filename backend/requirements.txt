@@ -12,5 +12,7 @@ aiofiles>=23.2.1
 qrcode[pil]>=7.4.2
 psutil>=5.9.6
 pyautogui>=0.9.54
-# MetaGPT from cloned repo
--e ../LV_MetaGptMetaGPT
+# MetaGPT from cloned repo (optional — base_agent.py falls back to pydantic
+# BaseModel when it's absent). Not copied to this Mac, so it's disabled here.
+# To re-enable: git clone MetaGPT to ../LV_MetaGptMetaGPT and uncomment.
+# -e ../LV_MetaGptMetaGPT

@@ -1,3 +1,5 @@
+from __future__ import annotations  # PEP 604 (str | None) hints work on Python 3.9
+
 import os
 import shutil
 from functools import lru_cache
@@ -61,11 +63,15 @@ def find_flutter() -> str | None:
     if on_path:
         return on_path
     return _first_existing([
+        # macOS — git-clone install and Homebrew (Apple Silicon + Intel)
+        os.path.expanduser("~/flutter/bin/flutter"),
+        "/opt/homebrew/bin/flutter",
+        "/opt/homebrew/Caskroom/flutter/latest/flutter/bin/flutter",
+        "/usr/local/bin/flutter",
+        # Windows fallbacks
         r"C:\flutter\bin\flutter.bat",
         r"C:\src\flutter\bin\flutter.bat",
         os.path.expanduser(r"~\flutter\bin\flutter.bat"),
-        "/usr/local/bin/flutter",
-        os.path.expanduser("~/flutter/bin/flutter"),
     ])
 
 
@@ -81,6 +87,22 @@ def find_keytool() -> str | None:
     candidates: list[str] = []
     if java_home:
         candidates.append(os.path.join(java_home, "bin", "keytool.exe" if _IS_WIN else "keytool"))
+    # macOS — ask the system for the active JDK (Temurin etc. register here)
+    if not _IS_WIN:
+        try:
+            import subprocess
+            result = subprocess.run(
+                ["/usr/libexec/java_home"], capture_output=True, text=True, timeout=5
+            )
+            mac_java_home = result.stdout.strip()
+            if mac_java_home:
+                candidates.append(os.path.join(mac_java_home, "bin", "keytool"))
+        except Exception:
+            pass
+        # Android Studio bundles a JBR with keytool
+        candidates += [
+            "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/keytool",
+        ]
     candidates += [
         r"C:\Program Files\Java\jdk-17\bin\keytool.exe",
         r"C:\Program Files\Android\Android Studio\jbr\bin\keytool.exe",

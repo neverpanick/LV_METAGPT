@@ -89,7 +89,7 @@ Return ONLY a valid JSON object:
   "summary": "What was built and the key Flutter architecture decisions"
 }}
 
-Your response is capped at 8000 tokens. Emit files IN THIS EXACT ORDER and stop
+Your response is capped at ~64000 tokens. Emit files IN THIS EXACT ORDER and stop
 cleanly after a complete file if you run low — the recovery system keeps every
 complete file. PUT lib/main.dart FIRST so the app always has an entry point.
 
@@ -127,7 +127,7 @@ HARD RULES — these prevent build failures:
 - No deprecated APIs (use `colorScheme`, not `primarySwatch`; `MaterialApp.router`).
 - Return ONLY the JSON object."""
 
-        response_text = await self._call_claude(client, prompt, 8192, token_callback)
+        response_text = await self._call_claude(client, prompt, 64000, token_callback)
 
         data = extract_json(response_text)
         used_fallback = False

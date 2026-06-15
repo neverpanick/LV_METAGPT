@@ -37,9 +37,12 @@ def _safe_alias(app_id: str) -> str:
 
 
 def _safe_dname_part(value: str, fallback: str) -> str:
-    """Escape characters that would break a keytool -dname (comma, equals, quotes)."""
-    cleaned = re.sub(r'[,="\\\n\r]', " ", value or "").strip()
-    return cleaned or fallback
+    """Return a value safe inside a keytool -dname RDN. Java's X500Name treats
+    , + = " \\ < > ; and newlines as special (a stray `+` joins multi-valued RDNs
+    and crashes the parser), so we whitelist to letters/digits/space/.-() only."""
+    cleaned = re.sub(r"[^A-Za-z0-9 .\-()]", " ", value or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:64] or fallback
 
 
 class KeystoreInfo:

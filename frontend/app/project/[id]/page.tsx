@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, Download, Wifi, WifiOff } from "lucide-react";
+import { ArrowLeft, Download, Wifi, WifiOff, Play } from "lucide-react";
 
 import { api } from "@/lib/api";
 import { connectWS, disconnectWS } from "@/lib/websocket";
@@ -51,6 +51,7 @@ export default function ProjectPage() {
   const [showStop,   setShowStop]   = useState(false);
   const [showDelete, setShowDelete] = useState(false);
   const [stopping,   setStopping]   = useState(false);
+  const [resuming,   setResuming]   = useState(false);
   const [deleting,   setDeleting]   = useState(false);
   const [showCode,   setShowCode]   = useState(false);
   const [showDocs,   setShowDocs]   = useState(false);
@@ -136,6 +137,43 @@ export default function ProjectPage() {
       setStopping(false);
     }
   };
+
+  const handleResume = async () => {
+    setResuming(true);
+    try {
+      await api.resumeProject(id);
+      toast({ title: "Resuming build", description: "Continuing from the last checkpoint." });
+      setPipelineStage(currentProject?.plan_data ? "building" : "planning");
+      // Re-open the live channel and restart polling (it was cleared when the project stopped).
+      connectWS(id);
+      if (pollingRef.current) clearInterval(pollingRef.current);
+      pollingRef.current = setInterval(async () => {
+        try {
+          const p = await api.getProject(id);
+          setCurrentProject(p);
+          if (p.status !== stageRef.current) setPipelineStage(p.status);
+          if (["done", "error", "stopped"].includes(p.status)) {
+            if (pollingRef.current) clearInterval(pollingRef.current);
+          }
+        } catch {}
+      }, 5000);
+    } catch (e: any) {
+      toast({
+        title: "Could not resume",
+        description: e?.message || "Try again in a moment.",
+        variant: "destructive",
+      });
+    } finally {
+      setResuming(false);
+    }
+  };
+
+  const canResume =
+    !resuming &&
+    (isStopped ||
+      pipelineStage === "error" ||
+      currentProject?.status === "stopped" ||
+      currentProject?.status === "error");
 
   const handleDelete = async () => {
     setDeleting(true);
@@ -247,6 +285,18 @@ export default function ProjectPage() {
               >
                 <BookOpen className="h-3.5 w-3.5" />
                 Docs
+              </Button>
+            )}
+            {canResume && (
+              <Button
+                size="sm"
+                disabled={resuming}
+                onClick={handleResume}
+                className="h-8 gap-1 text-xs bg-emerald-600 hover:bg-emerald-700"
+                title="Continue this project from where it stopped"
+              >
+                <Play className="h-3.5 w-3.5" />
+                {resuming ? "Resuming…" : "Resume"}
               </Button>
             )}
             {hasCode && (

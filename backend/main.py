@@ -83,7 +83,12 @@ async def websocket_endpoint(websocket: WebSocket, project_id: int) -> None:
         while True:
             # Keep connection alive; client pings keep it open
             await websocket.receive_text()
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
+        # RuntimeError("WebSocket is not connected") fires when the client
+        # drops between the disconnect message and the next receive — same
+        # outcome as a normal disconnect, so treat it the same.
+        pass
+    finally:
         manager.disconnect(project_id, websocket)
 
 

@@ -214,6 +214,97 @@ class PipelineOrchestrator:
             remove_gate(self.project_id)
             _orchestrators.pop(self.project_id, None)
 
+    async def resume(self, requirement: str, screen_paths: List[str]) -> None:
+        """Continue a stopped/failed project from the last checkpoint.
+
+        No saved plan  → restart from planning.
+        Plan not yet approved → re-arm the approval gate, then build.
+        Plan already approved → re-run the post-approval build/test/doc phase
+        using the saved plan (no need to regenerate the plan).
+        """
+        try:
+            from db.models import Project as _Proj
+            proj = self.db.query(_Proj).filter(_Proj.id == self.project_id).first()
+            plan_raw = proj.plan_data if proj else None
+            status_before = proj.status if proj else ""
+
+            if not plan_raw:
+                await self._run_inner(requirement, screen_paths)
+                return
+
+            await self._emit("system", "▶️ Resuming your build from the last checkpoint…", "stage_change")
+
+            plan = json.loads(plan_raw)
+            context: dict = {"requirement": requirement,
+                             "screens_context": plan.get("screens_context", "")}
+            if proj:
+                try:
+                    sub_opts = json.loads(proj.sub_options or "{}")
+                except Exception:
+                    sub_opts = {}
+                context.update({
+                    "platform": proj.platform or "web",
+                    "tech_stack": proj.tech_stack or "nextjs_react",
+                    "sub_options": sub_opts,
+                    "app_id": proj.app_id or "",
+                    "version_name": proj.version_name or "1.0.0",
+                    "version_code": proj.version_code or 1,
+                    "backend_language": proj.backend_language or "python",
+                    "frontend_language": proj.frontend_language or "typescript",
+                })
+            context["ceo_output"] = plan.get("ceo", {})
+            context["cto_output"] = plan.get("cto", {})
+            context["pm_output"] = plan.get("pm", {})
+
+            approved = bool(proj and proj.code_data) or status_before in (
+                "building", "testing", "documenting", "previewing", "done")
+
+            if not approved:
+                # Plan exists but was never approved — re-arm the gate and wait.
+                self._set_status("awaiting_approval")
+                await self._emit("system",
+                                 "⏸️ Plan ready — review and click Approve to continue.",
+                                 "approval_needed", {"plan": plan})
+                gate = get_gate(self.project_id)
+                approved2, _ = await gate.wait()
+                if not approved2:
+                    await self._emit("system",
+                                     "Resume paused — request changes to regenerate the plan.", "info")
+                    self._set_status("awaiting_approval")
+                    return
+
+            await self._run_after_approval(context)
+        except asyncio.CancelledError:
+            logger.info("Resume cancelled for project %s", self.project_id)
+            self._set_status("stopped")
+            await self._emit("system", "Project stopped by owner.", "system")
+        except Exception:
+            logger.exception("Resume failed for project %s", self.project_id)
+            await self._emit("system", "Resume failed during the build. Please try again.", "error")
+            self._set_status("error")
+        finally:
+            remove_gate(self.project_id)
+            _orchestrators.pop(self.project_id, None)
+
+    async def _halt_if_incomplete(self, result: dict, what: str) -> bool:
+        """STRICT fail-fast: if a code-gen agent's output was truncated or fell back
+        to a stub, stop the pipeline instead of building an incomplete app."""
+        if not isinstance(result, dict):
+            return False
+        if result.get("truncated") or result.get("used_fallback"):
+            reason = ("the response was truncated — some files/screens are missing"
+                      if result.get("truncated")
+                      else "generation fell back to a minimal stub")
+            await self._emit(
+                "system",
+                f"⛔ Build halted (fail-fast): {what} {reason}. Regenerate so the code is "
+                f"complete (try a shorter, clearer requirement), then build again.",
+                "error",
+            )
+            self._set_status("error")
+            return True
+        return False
+
     async def _run_inner(self, requirement: str, screen_paths: List[str]) -> None:
         self._set_status("planning")
         await self._emit("system", "🚀 AgentForge is starting your build...", "stage_change")
@@ -295,6 +386,11 @@ class PipelineOrchestrator:
                 self._set_status("error")
                 return
 
+        await self._run_after_approval(context)
+
+    # ── post-approval flow: code-gen → tests → docs → preview ───────────────────
+    # Factored out of _run_inner so resume() can re-enter here with a saved plan.
+    async def _run_after_approval(self, context: dict) -> None:
         # ── Mobile (Flutter) takes a dedicated build+compile path ───────────────
         if (context.get("platform") or "").lower() == "mobile":
             await self._build_mobile(context)
@@ -314,6 +410,8 @@ class PipelineOrchestrator:
         await self._emit_token_end("FrontendDeveloper")
         await self._emit("FrontendDeveloper", fe_result["message"], "message", {"file_count": len(fe_result.get("files", []))})
         context["frontend_output"] = fe_result
+        if await self._halt_if_incomplete(fe_result, "Frontend code generation —"):
+            return
 
         await self._emit("BackendDeveloper", "Designing the API, database schema, and writing backend services...", "thinking")
         be_result = await self.be_dev.execute(context, self.client, self._token_cb("BackendDeveloper"))
@@ -493,6 +591,8 @@ class PipelineOrchestrator:
         await self._emit_token_end("FrontendDeveloper")
         await self._emit("FrontendDeveloper", fe_result["message"], "message", {"file_count": len(fe_result.get("files", []))})
         context["frontend_output"] = fe_result
+        if await self._halt_if_incomplete(fe_result, "Flutter code generation —"):
+            return
 
         # 2 — FastAPI backend the app talks to
         await self._emit("BackendDeveloper", "Designing the FastAPI backend the mobile app will call...", "thinking")

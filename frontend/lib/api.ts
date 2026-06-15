@@ -49,6 +49,12 @@ export const api = {
   stopProject: (id: number) =>
     request<{ ok: boolean }>(`/projects/${id}/stop`, { method: "POST" }),
 
+  resumeProject: (id: number) =>
+    request<{ ok: boolean; resumed: boolean; from_status: string }>(
+      `/projects/${id}/resume`,
+      { method: "POST" },
+    ),
+
   deleteProject: (id: number) =>
     request<{ ok: boolean }>(`/projects/${id}`, { method: "DELETE" }),
 

@@ -15,7 +15,7 @@ from db.database import get_db, SessionLocal
 from db.models import Project, ChatMessage
 from pipeline.approval_gate import get_gate
 from pipeline.orchestrator import PipelineOrchestrator, _orchestrators
-from pipeline.runner import start_pipeline, cancel_pipeline, _pipeline_tasks
+from pipeline.runner import start_pipeline, cancel_pipeline, resume_pipeline, _pipeline_tasks
 
 router = APIRouter()
 
@@ -198,6 +198,28 @@ async def stop_project(project_id: int, db: Session = Depends(get_db)):
         db.commit()
 
     return {"ok": True}
+
+
+@router.post("/projects/{project_id}/resume")
+async def resume_project(project_id: int, db: Session = Depends(get_db)):
+    """Restart / continue a stopped or failed project from its last checkpoint."""
+    p = db.query(Project).filter(Project.id == project_id).first()
+    if not p:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    existing = _pipeline_tasks.get(project_id)
+    if existing and not existing.done():
+        raise HTTPException(status_code=409, detail="This project is already running.")
+    if p.status == "done":
+        raise HTTPException(status_code=400, detail="Project is already complete — nothing to resume.")
+
+    try:
+        screen_paths = json.loads(p.screen_paths) if p.screen_paths else []
+    except Exception:
+        screen_paths = []
+
+    await resume_pipeline(project_id, p.requirement, screen_paths)
+    return {"ok": True, "resumed": True, "from_status": p.status}
 
 
 @router.delete("/projects/{project_id}")
